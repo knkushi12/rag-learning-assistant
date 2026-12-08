@@ -1,0 +1,6 @@
+Python
+Streamlit
+Sentence Transformers
+FAISS
+Google Gemini API
+PyPDF
