@@ -1,84 +1,260 @@
 import streamlit as st
-import tensorflow as tf
+import os
 import numpy as np
-import matplotlib.pyplot as plt
+import faiss
 
-# Load trained model
-model = tf.keras.models.load_model(
-    "models/fashion_model.keras"
-)
+from pypdf import PdfReader
+from sentence_transformers import SentenceTransformer
+from google import genai
 
-# Fashion-MNIST class names
-class_names = [
-    "T-shirt/top",
-    "Trouser",
-    "Pullover",
-    "Dress",
-    "Coat",
-    "Sandal",
-    "Shirt",
-    "Sneaker",
-    "Bag",
-    "Ankle boot"
-]
+# Page settings
+st.set_page_config(page_title="RAG Learning Assistant")
 
-# Load test dataset
-(x_train, y_train), (x_test, y_test) = (
-    tf.keras.datasets.fashion_mnist.load_data()
-)
-
-# Application title
-st.title("Fashion Image Classification")
+st.title("Technical Training Learning Assistant")
 
 st.write(
-    "This application uses a Convolutional Neural Network "
-    "to classify clothing images."
+    "Upload PDF documents and ask questions "
+    "based on their contents."
 )
 
-st.write("Select a test image to see the model prediction.")
+# Get API key
+api_key = os.getenv("GEMINI_API_KEY")
 
-# Select image number
-image_number = st.slider(
-    "Select an image number",
-    0,
-    9999,
-    0
+if not api_key:
+    try:
+        api_key = st.secrets["GEMINI_API_KEY"]
+    except Exception:
+        api_key = None
+
+if not api_key:
+    st.error(
+        "Gemini API key not found. "
+        "Configure GEMINI_API_KEY before using the app."
+    )
+    st.stop()
+
+client = genai.Client(api_key=api_key)
+
+# Load embedding model
+@st.cache_resource
+def load_embedding_model():
+    return SentenceTransformer("all-MiniLM-L6-v2")
+
+embedding_model = load_embedding_model()
+
+# Store document information
+if "chunks" not in st.session_state:
+    st.session_state.chunks = []
+
+if "index" not in st.session_state:
+    st.session_state.index = None
+
+
+# Extract text from PDF
+def extract_text(pdf_files):
+
+    all_pages = []
+
+    for pdf in pdf_files:
+
+        reader = PdfReader(pdf)
+
+        for page_number, page in enumerate(reader.pages):
+
+            text = page.extract_text()
+
+            if text:
+                all_pages.append({
+                    "text": text,
+                    "source": pdf.name,
+                    "page": page_number + 1
+                })
+
+    return all_pages
+
+
+# Divide text into smaller chunks
+def create_chunks(pages, chunk_size=150, overlap=30):
+
+    chunks = []
+
+    for page in pages:
+
+        words = page["text"].split()
+
+        start = 0
+
+        while start < len(words):
+
+            end = start + chunk_size
+
+            chunk_text = " ".join(words[start:end])
+
+            if chunk_text.strip():
+
+                chunks.append({
+                    "text": chunk_text,
+                    "source": page["source"],
+                    "page": page["page"]
+                })
+
+            start += chunk_size - overlap
+
+    return chunks
+
+
+# Upload PDF documents
+uploaded_files = st.file_uploader(
+    "Upload PDF documents",
+    type=["pdf"],
+    accept_multiple_files=True
 )
 
-# Display selected image
-image = x_test[image_number]
+if st.button("Process Documents"):
 
-st.image(
-    image,
-    caption="Selected Fashion-MNIST image",
-    width=200
+    if uploaded_files:
+
+        with st.spinner("Reading and processing documents..."):
+
+            pages = extract_text(uploaded_files)
+
+            chunks = create_chunks(pages)
+
+            if not chunks:
+                st.error(
+                    "No readable text was found in the PDFs."
+                )
+            else:
+
+                texts = [chunk["text"] for chunk in chunks]
+
+                embeddings = embedding_model.encode(
+                    texts,
+                    normalize_embeddings=True
+                )
+
+                embeddings = np.array(
+                    embeddings,
+                    dtype="float32"
+                )
+
+                index = faiss.IndexFlatIP(
+                    embeddings.shape[1]
+                )
+
+                index.add(embeddings)
+
+                st.session_state.chunks = chunks
+                st.session_state.index = index
+
+                st.success(
+                    "Documents processed successfully!"
+                )
+
+    else:
+        st.warning("Please upload at least one PDF.")
+
+
+# Ask questions
+st.subheader("Ask a Question")
+
+question = st.text_input(
+    "Enter your question about the uploaded documents"
 )
 
-# Prepare image for prediction
-input_image = image.reshape(1, 28, 28, 1)
-input_image = input_image / 255.0
+if st.button("Get Answer"):
 
-# Predict button
-if st.button("Classify Image"):
+    if st.session_state.index is None:
 
-    prediction = model.predict(input_image)
+        st.warning("Please process your documents first.")
 
-    predicted_class = np.argmax(prediction)
+    elif not question.strip():
 
-    confidence = np.max(prediction) * 100
+        st.warning("Please enter a question.")
 
-    st.success(
-        "Predicted Category: "
-        + class_names[predicted_class]
-    )
+    else:
 
-    st.write(
-        "Actual Category: "
-        + class_names[y_test[image_number]]
-    )
+        with st.spinner("Searching for relevant information..."):
 
-    st.write(
-        "Prediction Confidence: "
-        + str(round(confidence, 2))
-        + "%"
-    )
+            # Convert question into embedding
+            query_embedding = embedding_model.encode(
+                [question],
+                normalize_embeddings=True
+            )
+
+            query_embedding = np.array(
+                query_embedding,
+                dtype="float32"
+            )
+
+            # Retrieve relevant passages
+            scores, indices = st.session_state.index.search(
+                query_embedding,
+                3
+            )
+
+            retrieved_chunks = []
+
+            for score, idx in zip(scores[0], indices[0]):
+
+                if idx >= 0 and score >= 0.30:
+                    retrieved_chunks.append(
+                        st.session_state.chunks[idx]
+                    )
+
+            if not retrieved_chunks:
+
+                st.warning(
+                    "I could not find sufficient supporting "
+                    "information in the uploaded documents."
+                )
+
+            else:
+
+                context = ""
+
+                for chunk in retrieved_chunks:
+
+                    context += (
+                        "\nSource: " + chunk["source"]
+                        + ", Page: " + str(chunk["page"])
+                        + "\n" + chunk["text"] + "\n"
+                    )
+
+                prompt = f"""
+                You are a technical learning assistant.
+
+                Answer the user's question using ONLY the
+                information in the context below.
+
+                If the context does not contain enough
+                information, clearly say that you cannot
+                answer based on the uploaded documents.
+
+                Do not invent facts or sources.
+
+                Context:
+                {context}
+
+                Question:
+                {question}
+                """
+
+                response = client.models.generate_content(
+                    model="gemini-2.5-flash",
+                    contents=prompt
+                )
+
+                st.subheader("Answer")
+
+                st.write(response.text)
+
+                st.subheader("Sources")
+
+                for chunk in retrieved_chunks:
+
+                    st.write(
+                        chunk["source"]
+                        + " - Page "
+                        + str(chunk["page"])
+                    )
